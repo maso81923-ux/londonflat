@@ -13,8 +13,63 @@
  * using the Supabase REST API, so a price/image change updates rather than duplicates.
  */
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import { createServiceClient, NOT_CONFIGURED_MESSAGE, NOT_CONFIGURED_DETAIL } from '../server/supabaseAdmin';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+
+// ─── Server-side service client ─────────────────────────────────────────────
+// Inlined on purpose. Vercel compiles each api/*.ts to ESM without rewriting
+// relative specifiers, so importing ../server/supabaseAdmin crashed the function
+// at load time (ERR_MODULE_NOT_FOUND -> FUNCTION_INVOCATION_FAILED) before the
+// handler ever ran. Vercel functions must import npm packages only.
+//
+// The key is read from process.env at call time, so it is never inlined into
+// client code and never committed to the repo. This client bypasses RLS, which
+// is why feed_listings / agency_feeds can be written here but not in a browser.
+
+const DEFAULT_SUPABASE_URL = 'https://qpmgaejnvxgrzrdxpitt.supabase.co';
+
+/** Message returned when the server key has not been configured. */
+const NOT_CONFIGURED_MESSAGE = 'feed ingestion not configured';
+
+const NOT_CONFIGURED_DETAIL =
+  'Set SUPABASE_SERVICE_ROLE_KEY in the hosting environment (Vercel → Settings → ' +
+  'Environment Variables) to enable feed ingestion. It is never committed to the repo.';
+
+/**
+ * The service-role key, or null when the environment does not define it.
+ * SUPABASE_SERVICE_ROLE_KEY is the documented name; SUPABASE_SECRET_KEY is
+ * accepted as a fallback for hosts that use the newer naming.
+ */
+function getServiceRoleKey(): string | null {
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    '';
+  const trimmed = key.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isIngestionConfigured(): boolean {
+  return getServiceRoleKey() !== null;
+}
+
+/**
+ * Create a service-role client. Call this INSIDE a request handler, never at
+ * module scope, so the key is resolved per invocation.
+ *
+ * Returns null when the key is absent — callers must then fail closed with a
+ * 503 and must not fall back to the publishable key.
+ */
+function createServiceClient(): SupabaseClient | null {
+  const key = getServiceRoleKey();
+  if (!key) return null;
+
+  const url = (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
+
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+}
+
 
 // ─── Greater London postcode filter ───────────────────────────────────────
 const CORE_LONDON = ['EC', 'WC', 'E', 'N', 'NW', 'SE', 'SW', 'W'];
@@ -269,66 +324,71 @@ async function persistListings(
 
 // ─── Handler ──────────────────────────────────────────────────────────────
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.status(200).end();
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'POST only' });
-  }
-
-  const { agency, url, sitemap, limit = 20, persist = false } = req.body || {};
-  if (!agency || !url) {
-    return res.status(400).json({ error: 'agency and url are required' });
-  }
-
   try {
-    const urls = (await discoverUrls(url, sitemap)).slice(0, Math.min(limit, 50));
-    const listings: ScrapedListing[] = [];
-    for (const u of urls) {
-      try {
-        const html = await fetchText(u);
-        listings.push(extractListing(html, u));
-      } catch {
-        /* skip unreachable page */
-      }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') return res.status(200).end();
+    if (req.method !== 'POST') {
+      return res.status(405).json({ error: 'POST only' });
     }
 
-    // Deduplicate by source URL (in-run)
-    const seen = new Set<string>();
-    const deduped = listings.filter((l) => {
-      if (seen.has(l.source_url)) return false;
-      seen.add(l.source_url);
-      return true;
-    });
-
-    // Greater London filter
-    const london = deduped.filter((l) => l.is_london);
-
-    let persisted = 0;
-    if (persist) {
-      // Fail closed: no server key means no writes. Read-only scraping below
-      // works without it, so an agency can preview a feed before it is wired.
-      const client = createServiceClient();
-      if (!client) {
-        return res.status(503).json({
-          error: NOT_CONFIGURED_MESSAGE,
-          detail: NOT_CONFIGURED_DETAIL,
-          persisted: 0,
-        });
-      }
-      persisted = await persistListings(client, agency, url, london);
+    const { agency, url, sitemap, limit = 20, persist = false } = req.body || {};
+    if (!agency || !url) {
+      return res.status(400).json({ error: 'agency and url are required' });
     }
 
-    return res.status(200).json({
-      agency,
-      discovered: urls.length,
-      scraped: deduped.length,
-      london_count: london.length,
-      persisted,
-      results: london,
-    });
+    try {
+      const urls = (await discoverUrls(url, sitemap)).slice(0, Math.min(limit, 50));
+      const listings: ScrapedListing[] = [];
+      for (const u of urls) {
+        try {
+          const html = await fetchText(u);
+          listings.push(extractListing(html, u));
+        } catch {
+          /* skip unreachable page */
+        }
+      }
+
+      // Deduplicate by source URL (in-run)
+      const seen = new Set<string>();
+      const deduped = listings.filter((l) => {
+        if (seen.has(l.source_url)) return false;
+        seen.add(l.source_url);
+        return true;
+      });
+
+      // Greater London filter
+      const london = deduped.filter((l) => l.is_london);
+
+      let persisted = 0;
+      if (persist) {
+        // Fail closed: no server key means no writes. Read-only scraping below
+        // works without it, so an agency can preview a feed before it is wired.
+        const client = createServiceClient();
+        if (!client) {
+          return res.status(503).json({
+            error: NOT_CONFIGURED_MESSAGE,
+            detail: NOT_CONFIGURED_DETAIL,
+            persisted: 0,
+          });
+        }
+        persisted = await persistListings(client, agency, url, london);
+      }
+
+      return res.status(200).json({
+        agency,
+        discovered: urls.length,
+        scraped: deduped.length,
+        london_count: london.length,
+        persisted,
+        results: london,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'scrape failed' });
+    }
   } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'scrape failed' });
+    // Never let a crash surface as an opaque FUNCTION_INVOCATION_FAILED.
+    return res.status(500).json({ error: String(err && err.message || err) });
   }
 }
