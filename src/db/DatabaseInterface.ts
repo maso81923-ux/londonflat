@@ -14,7 +14,7 @@ import {
 
 export interface Database {
   getCurrentUser(): Promise<UserProfile | null>;
-  login(email: string): Promise<UserProfile | null>;
+  login(email: string, password?: string): Promise<UserProfile | null>;
   logout(): Promise<void>;
   registerUser(fullName: string, email: string, role: UserRole, phone?: string): Promise<UserProfile>;
   registerAgency(userId: string, companyName: string, licenseNumber: string, phone: string, officeAddress: string, website?: string): Promise<AgencyDetails>;

@@ -27,13 +27,12 @@ export class SupabaseDatabase implements Database {
     return profile;
   }
 
-  async login(email: string): Promise<UserProfile | null> {
-    // In a real app, we'd need a password. For this demo, we might use magic links or a dummy password.
-    // The lead mentioned "Enable email/password auth in Supabase".
-    // I'll assume standard login for now.
+  async login(email: string, password?: string): Promise<UserProfile | null> {
+    // Email + password sign-in against Supabase Auth. The admin page supplies the
+    // real password; legacy callers that omit one keep the old demo password.
     const { data, error } = await supabase.auth.signInWithPassword({
       email,
-      password: 'Password123!', // Demo password
+      password: password ?? 'Password123!',
     });
 
     if (error || !data.user) return null;

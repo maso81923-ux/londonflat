@@ -956,7 +956,7 @@ export class MockDatabase implements Database {
     return this.currentUser;
   }
 
-  async login(email: string): Promise<UserProfile | null> {
+  async login(email: string, _password?: string): Promise<UserProfile | null> {
     const user = this.users.find(u => u.email.toLowerCase() === email.toLowerCase());
     if (user) {
       this.currentUser = user;
