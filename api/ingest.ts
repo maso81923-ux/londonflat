@@ -29,7 +29,8 @@ import { XMLParser } from 'fast-xml-parser';
 // SUPABASE_SERVICE_ROLE_KEY stays supported as the optional server-to-server /
 // cron path. It is read from process.env at call time and never committed.
 
-const DEFAULT_SUPABASE_URL = 'https://qpmgaejnvxgrzrdxpitt.supabase.co';
+const PROJECT_REF = 'qpmgaejnvxgrzrdxpitt';
+const DEFAULT_SUPABASE_URL = `https://${PROJECT_REF}.supabase.co`;
 
 /**
  * The publishable (anon) key. Public by design — it is the same value already
@@ -47,17 +48,18 @@ const NOT_CONFIGURED_DETAIL =
   'optional and only needed for server-to-server or cron calls.';
 
 function supabaseUrl(): string {
-  return (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
+  // The hosting project's SUPABASE_URL may still name a retired project, and a
+  // token issued by this project is rejected there (401), which made every
+  // admin session look unauthorised. Only honour the variable when it is this
+  // project; otherwise use the canonical URL.
+  const env = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  return env.includes(PROJECT_REF) ? env : DEFAULT_SUPABASE_URL;
 }
 
 function getPublishableKey(): string {
-  const key =
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    '';
-  const trimmed = key.trim();
-  return trimmed.length > 0 ? trimmed : DEFAULT_PUBLISHABLE_KEY;
+  // Pinned on purpose: an env key left over from a retired project is not
+  // accepted by this project's PostgREST. This key is public either way.
+  return DEFAULT_PUBLISHABLE_KEY;
 }
 
 /**
