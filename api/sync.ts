@@ -4,38 +4,59 @@
  * GET /api/sync — Sync every active feed registered in agency_feeds
  * GET /api/sync?feed_id=<uuid> — Sync one registered feed
  *
+ * Auth: `Authorization: Bearer <admin access token>`. The token is checked
+ * against public.user_profiles (role must be 'admin') and then used for the
+ * writes, so the admin RLS policies apply — the sync runs on the signed-in
+ * administrator's own permission and needs no hosting key.
+ *
+ * SUPABASE_SERVICE_ROLE_KEY stays supported as the optional server-to-server /
+ * cron path (read from process.env inside the handler, never committed).
+ * Without either credential the endpoint fails closed with a 401.
+ *
  * This is a Vercel serverless function designed to be called on a schedule
  * (e.g. a Vercel Cron Job every 15 minutes, or triggered manually).
- *
- * Writes go through a service-role client built inside the handler from
- * process.env (inlined below — nothing outside api/ may be imported). feed_listings
- * and agency_feeds are RLS-protected, so the publishable key can no longer write
- * them and must never be used here. Without the key the endpoint fails closed
- * with a 503.
  */
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { XMLParser } from 'fast-xml-parser';
 
-// ─── Server-side service client ─────────────────────────────────────────────
+// ─── Credentials: the administrator's own session ───────────────────────────
 // Inlined on purpose. Vercel compiles each api/*.ts to ESM without rewriting
 // relative specifiers, so importing ../server/supabaseAdmin crashed the function
 // at load time (ERR_MODULE_NOT_FOUND -> FUNCTION_INVOCATION_FAILED) before the
 // handler ever ran. Vercel functions must import npm packages only.
-//
-// The key is read from process.env at call time, so it is never inlined into
-// client code and never committed to the repo. This client bypasses RLS, which
-// is why feed_listings / agency_feeds can be written here but not in a browser.
 
 const DEFAULT_SUPABASE_URL = 'https://qpmgaejnvxgrzrdxpitt.supabase.co';
 
-/** Message returned when the server key has not been configured. */
-const NOT_CONFIGURED_MESSAGE = 'feed ingestion not configured';
+/**
+ * The publishable (anon) key. Public by design — it is the same value already
+ * shipped in src/db/supabaseClient.ts. It only identifies the project to
+ * PostgREST and is never enough to write on its own.
+ */
+const DEFAULT_PUBLISHABLE_KEY = 'sb_publishable_sowtXiQPWwwvygDiLFfPbg_UV7OXpS2';
+
+/** Message returned when no credential that can write is available. */
+const NOT_CONFIGURED_MESSAGE = 'administrator session required';
 
 const NOT_CONFIGURED_DETAIL =
-  'Set SUPABASE_SERVICE_ROLE_KEY in the hosting environment (Vercel → Settings → ' +
-  'Environment Variables) to enable feed ingestion. It is never committed to the repo.';
+  'Sign in at /admin and retry: feed sync runs on the administrator’s own ' +
+  'session (Authorization: Bearer <access token>). SUPABASE_SERVICE_ROLE_KEY is ' +
+  'optional and only needed for server-to-server or cron calls.';
+
+function supabaseUrl(): string {
+  return (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
+}
+
+function getPublishableKey(): string {
+  const key =
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    '';
+  const trimmed = key.trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_PUBLISHABLE_KEY;
+}
 
 /**
  * The service-role key, or null when the environment does not define it.
@@ -51,25 +72,78 @@ function getServiceRoleKey(): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function isIngestionConfigured(): boolean {
-  return getServiceRoleKey() !== null;
-}
-
 /**
  * Create a service-role client. Call this INSIDE a request handler, never at
  * module scope, so the key is resolved per invocation.
  *
- * Returns null when the key is absent — callers must then fail closed with a
- * 503 and must not fall back to the publishable key.
+ * Returns null when the key is absent. This is the OPTIONAL path; when it is
+ * absent the caller uses the administrator's session instead, and never falls
+ * back to the publishable key for writes.
  */
 function createServiceClient(): SupabaseClient | null {
   const key = getServiceRoleKey();
   if (!key) return null;
 
-  const url = (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
-
-  return createClient(url, key, {
+  return createClient(supabaseUrl(), key, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+}
+
+/** `Authorization: Bearer <jwt>` → the token, or null. */
+function getBearerToken(req: VercelRequest): string | null {
+  const header = req.headers['authorization'];
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(String(raw).trim());
+  return match ? match[1] : null;
+}
+
+/** Read `sub` out of a JWT payload without verifying it (PostgREST verifies). */
+function jwtSubject(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+    );
+    return typeof payload?.sub === 'string' && payload.sub ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when the token resolves, through PostgREST as that user, to exactly
+ * one user_profiles row with role = 'admin'.
+ */
+async function isAdminSession(token: string): Promise<boolean> {
+  const sub = jwtSubject(token);
+  if (!sub) return false;
+  try {
+    const res = await fetch(
+      `${supabaseUrl()}/rest/v1/user_profiles?select=role&id=eq.${encodeURIComponent(sub)}`,
+      {
+        headers: {
+          apikey: getPublishableKey(),
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    if (!res.ok) return false;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows.length === 1 && rows[0]?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+/** A client that writes as the administrator whose token this is. */
+function createSessionClient(token: string): SupabaseClient {
+  return createClient(supabaseUrl(), getPublishableKey(), {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { headers: { Authorization: `Bearer ${token}` } },
   });
 }
 
@@ -408,14 +482,38 @@ async function syncFeed(client: SupabaseClient, feed: FeedRow): Promise<SyncResu
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+    if (req.method === 'OPTIONS') return res.status(200).end();
+
     if (req.method !== 'GET') {
       return res.status(405).json({ error: 'Method not allowed. Use GET to trigger sync.' });
     }
 
-    // Fail closed: no server key, no sync. Never fall back to the publishable key.
-    const client = createServiceClient();
-    if (!client) {
-      return res.status(503).json({ error: NOT_CONFIGURED_MESSAGE, detail: NOT_CONFIGURED_DETAIL });
+    // ─── Who is syncing? ──────────────────────────────────────────────────
+    // Primary path: the signed-in administrator's own token — checked against
+    // user_profiles, then used for the writes so the admin RLS policies apply.
+    // Fallback: the optional service key for server-to-server / cron calls.
+    // The publishable key alone never writes.
+    const bearer = getBearerToken(req);
+    let client: SupabaseClient;
+    let authMode: 'admin-session' | 'service-key';
+
+    if (bearer) {
+      if (!(await isAdminSession(bearer))) {
+        return res.status(403).json({ error: NOT_CONFIGURED_MESSAGE });
+      }
+      client = createSessionClient(bearer);
+      authMode = 'admin-session';
+    } else {
+      const service = createServiceClient();
+      if (!service) {
+        return res.status(401).json({ error: NOT_CONFIGURED_MESSAGE, detail: NOT_CONFIGURED_DETAIL });
+      }
+      client = service;
+      authMode = 'service-key';
     }
 
     const feedId = req.query.feed_id as string | undefined;
@@ -434,6 +532,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (rows.length === 0) {
       return res.status(200).json({
         synced_at: new Date().toISOString(),
+        auth: authMode,
         feeds_synced: 0,
         total_imported: 0,
         total_failed: 0,
@@ -449,6 +548,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     return res.status(200).json({
       synced_at: new Date().toISOString(),
+      auth: authMode,
       feeds_synced: results.length,
       total_imported: results.reduce((sum, r) => sum + r.imported, 0),
       total_failed: results.reduce((sum, r) => sum + r.failed, 0),

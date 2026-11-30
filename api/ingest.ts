@@ -1,9 +1,12 @@
 /**
  * LondonFlat Feed Ingestion API Endpoint
- * 
- * POST /api/ingest — Ingest feed data (XML or JSON) with API key auth
+ *
+ * POST /api/ingest — Ingest feed data (XML or JSON)
+ *   Auth: `Authorization: Bearer <admin access token>` (primary — runs on the
+ *   signed-in administrator's own session) or `X-API-Key` for third-party
+ *   agency feeds (needs the optional SUPABASE_SERVICE_ROLE_KEY).
  * GET  /api/ingest?feed_id=...&status — Return feed sync status
- * 
+ *
  * This is a Vercel serverless function. Deploy auto-detects files in /api.
  */
 
@@ -11,24 +14,51 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { XMLParser } from 'fast-xml-parser';
 
-// ─── Server-side service client ─────────────────────────────────────────────
+// ─── Credentials: the administrator's own session ───────────────────────────
 // Inlined on purpose. Vercel compiles each api/*.ts to ESM without rewriting
 // relative specifiers, so importing ../server/supabaseAdmin crashed the function
 // at load time (ERR_MODULE_NOT_FOUND -> FUNCTION_INVOCATION_FAILED) before the
 // handler ever ran. Vercel functions must import npm packages only.
 //
-// The key is read from process.env at call time, so it is never inlined into
-// client code and never committed to the repo. This client bypasses RLS, which
-// is why feed_listings / agency_feeds can be written here but not in a browser.
+// Writes run on the SIGNED-IN ADMINISTRATOR'S session, not on a hosting key:
+// the request carries `Authorization: Bearer <access token>`, that token is
+// checked against public.user_profiles (role must be 'admin'), and the same
+// token is then used for the writes so PostgREST evaluates the admin RLS
+// policies. Nothing secret is stored in the hosting dashboard.
+//
+// SUPABASE_SERVICE_ROLE_KEY stays supported as the optional server-to-server /
+// cron path. It is read from process.env at call time and never committed.
 
 const DEFAULT_SUPABASE_URL = 'https://qpmgaejnvxgrzrdxpitt.supabase.co';
 
-/** Message returned when the server key has not been configured. */
-const NOT_CONFIGURED_MESSAGE = 'feed ingestion not configured';
+/**
+ * The publishable (anon) key. Public by design — it is the same value already
+ * shipped in src/db/supabaseClient.ts. It only identifies the project to
+ * PostgREST and is never enough to write on its own.
+ */
+const DEFAULT_PUBLISHABLE_KEY = 'sb_publishable_sowtXiQPWwwvygDiLFfPbg_UV7OXpS2';
+
+/** Message returned when no credential that can write is available. */
+const NOT_CONFIGURED_MESSAGE = 'administrator session required';
 
 const NOT_CONFIGURED_DETAIL =
-  'Set SUPABASE_SERVICE_ROLE_KEY in the hosting environment (Vercel → Settings → ' +
-  'Environment Variables) to enable feed ingestion. It is never committed to the repo.';
+  'Sign in at /admin and retry: feed ingestion runs on the administrator’s own ' +
+  'session (Authorization: Bearer <access token>). SUPABASE_SERVICE_ROLE_KEY is ' +
+  'optional and only needed for server-to-server or cron calls.';
+
+function supabaseUrl(): string {
+  return (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
+}
+
+function getPublishableKey(): string {
+  const key =
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    '';
+  const trimmed = key.trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_PUBLISHABLE_KEY;
+}
 
 /**
  * The service-role key, or null when the environment does not define it.
@@ -44,25 +74,78 @@ function getServiceRoleKey(): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function isIngestionConfigured(): boolean {
-  return getServiceRoleKey() !== null;
-}
-
 /**
  * Create a service-role client. Call this INSIDE a request handler, never at
  * module scope, so the key is resolved per invocation.
  *
- * Returns null when the key is absent — callers must then fail closed with a
- * 503 and must not fall back to the publishable key.
+ * Returns null when the key is absent. This is the OPTIONAL path; when it is
+ * absent the caller uses the administrator's session instead, and never falls
+ * back to the publishable key for writes.
  */
 function createServiceClient(): SupabaseClient | null {
   const key = getServiceRoleKey();
   if (!key) return null;
 
-  const url = (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
-
-  return createClient(url, key, {
+  return createClient(supabaseUrl(), key, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+}
+
+/** `Authorization: Bearer <jwt>` → the token, or null. */
+function getBearerToken(req: VercelRequest): string | null {
+  const header = req.headers['authorization'];
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(String(raw).trim());
+  return match ? match[1] : null;
+}
+
+/** Read `sub` out of a JWT payload without verifying it (PostgREST verifies). */
+function jwtSubject(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+    );
+    return typeof payload?.sub === 'string' && payload.sub ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when the token resolves, through PostgREST as that user, to exactly
+ * one user_profiles row with role = 'admin'.
+ */
+async function isAdminSession(token: string): Promise<boolean> {
+  const sub = jwtSubject(token);
+  if (!sub) return false;
+  try {
+    const res = await fetch(
+      `${supabaseUrl()}/rest/v1/user_profiles?select=role&id=eq.${encodeURIComponent(sub)}`,
+      {
+        headers: {
+          apikey: getPublishableKey(),
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    if (!res.ok) return false;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows.length === 1 && rows[0]?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+/** A client that writes as the administrator whose token this is. */
+function createSessionClient(token: string): SupabaseClient {
+  return createClient(supabaseUrl(), getPublishableKey(), {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { headers: { Authorization: `Bearer ${token}` } },
   });
 }
 
@@ -289,10 +372,41 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // POST: ingest
     if (req.method === 'POST') {
-      const apiKey = req.headers['x-api-key'] as string || req.headers['authorization']?.replace('Bearer ', '') || '';
+      const apiKeyHeader = (req.headers['x-api-key'] as string) || '';
+      const bearer = getBearerToken(req);
 
-      if (!apiKey) {
-        return res.status(401).json({ error: 'Missing API key. Provide an X-API-Key header.' });
+      // ─── Who is writing? ────────────────────────────────────────────────
+      // Primary path: a signed-in administrator's own token. It is checked
+      // against user_profiles and then used for the writes, so the admin RLS
+      // policies do the work — no hosting key involved.
+      // Fallback: a registered agency's X-API-Key, which needs the optional
+      // server-side service key because an agency has no user session.
+      let client: SupabaseClient;
+      let authMode: 'admin-session' | 'agency-api-key';
+
+      if (bearer) {
+        if (!(await isAdminSession(bearer))) {
+          return res.status(403).json({ error: NOT_CONFIGURED_MESSAGE, imported: 0 });
+        }
+        client = createSessionClient(bearer);
+        authMode = 'admin-session';
+      } else {
+        if (!apiKeyHeader) {
+          return res.status(401).json({
+            error: 'Missing API key. Provide an X-API-Key header, or sign in as an administrator and send Authorization: Bearer <access token>.',
+            imported: 0,
+          });
+        }
+        const service = createServiceClient();
+        if (!service) {
+          return res.status(503).json({
+            error: 'feed ingestion not configured',
+            detail: NOT_CONFIGURED_DETAIL,
+            imported: 0,
+          });
+        }
+        client = service;
+        authMode = 'agency-api-key';
       }
 
       const contentType = req.headers['content-type'] || '';
@@ -312,32 +426,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(422).json({ error: `Feed parsing failed: ${err.message}`, imported: 0 });
       }
 
-      // ─── Persist through the server-side service-role client ─────────────────
-      // feed_listings / agency_feeds are RLS-protected: the publishable key can no
-      // longer write them, and the key must never reach the browser. Fail closed
-      // when the server key is absent rather than falling back to the anon key.
-      const client = createServiceClient();
-      if (!client) {
-        return res.status(503).json({
-          error: NOT_CONFIGURED_MESSAGE,
-          detail: NOT_CONFIGURED_DETAIL,
+      // ─── Which registered feed do these listings belong to? ─────────────
+      // An agency API key identifies its own feed row. An administrator session
+      // may name the feed explicitly with feed_id instead (and may still send
+      // the agency key, in which case the key wins).
+      const bodyFeedId =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body.feed_id || req.body.feedId)
+          : undefined;
+      const feedId = bodyFeedId || req.query.feed_id;
+
+      if (!apiKeyHeader && !feedId) {
+        return res.status(400).json({
+          error: 'Provide an X-API-Key header, or a feed_id when using an administrator session.',
           imported: 0,
         });
       }
 
-      // The API key is the agency's subscription credential: it identifies the
-      // registered feed row the listings belong to.
-      const { data: feed, error: feedError } = await client
+      let feedQuery = client
         .from('agency_feeds')
-        .select('id, agency_name, is_active')
-        .eq('api_key', apiKey)
-        .maybeSingle();
+        .select('id, agency_name, is_active');
+      feedQuery = apiKeyHeader
+        ? feedQuery.eq('api_key', apiKeyHeader)
+        : feedQuery.eq('id', String(feedId));
+
+      const { data: feed, error: feedError } = await feedQuery.maybeSingle();
 
       if (feedError) {
         return res.status(500).json({ error: `Feed lookup failed: ${feedError.message}`, imported: 0 });
       }
       if (!feed) {
-        return res.status(403).json({ error: 'Invalid API key: no registered agency feed matches this key', imported: 0 });
+        return res.status(403).json({
+          error: 'No registered agency feed matches this credential',
+          imported: 0,
+        });
       }
       if (feed.is_active === false) {
         return res.status(409).json({ error: `Feed for ${feed.agency_name} is inactive`, imported: 0 });
@@ -377,6 +499,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json({
         feed_id: feed.id,
         agency: feed.agency_name,
+        auth: authMode,
         imported,
         failed,
         properties: properties.slice(0, 5), // return first 5 for verification
