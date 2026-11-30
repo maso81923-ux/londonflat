@@ -9,30 +9,54 @@
  * (or list-page links), extraction via schema.org JSON-LD + OpenGraph/meta tags,
  * filtered to Greater London postcodes, deduplicated by source URL.
  *
- * Persist=true upserts into feed_listings keyed on (agency_id, external_id=source_url)
- * using the Supabase REST API, so a price/image change updates rather than duplicates.
+ * Read-only scraping needs no credential at all. persist=true writes, so it
+ * needs either `Authorization: Bearer <admin access token>` (primary — the write
+ * runs on the signed-in administrator's own session) or the optional
+ * SUPABASE_SERVICE_ROLE_KEY for server-to-server calls.
+ *
+ * Persist upserts into feed_listings keyed on (agency_id, external_id=source_url),
+ * so a price/image change updates rather than duplicates.
  */
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-// ─── Server-side service client ─────────────────────────────────────────────
+// ─── Credentials: the administrator's own session ───────────────────────────
 // Inlined on purpose. Vercel compiles each api/*.ts to ESM without rewriting
 // relative specifiers, so importing ../server/supabaseAdmin crashed the function
 // at load time (ERR_MODULE_NOT_FOUND -> FUNCTION_INVOCATION_FAILED) before the
 // handler ever ran. Vercel functions must import npm packages only.
-//
-// The key is read from process.env at call time, so it is never inlined into
-// client code and never committed to the repo. This client bypasses RLS, which
-// is why feed_listings / agency_feeds can be written here but not in a browser.
 
 const DEFAULT_SUPABASE_URL = 'https://qpmgaejnvxgrzrdxpitt.supabase.co';
 
-/** Message returned when the server key has not been configured. */
-const NOT_CONFIGURED_MESSAGE = 'feed ingestion not configured';
+/**
+ * The publishable (anon) key. Public by design — it is the same value already
+ * shipped in src/db/supabaseClient.ts. It only identifies the project to
+ * PostgREST and is never enough to write on its own.
+ */
+const DEFAULT_PUBLISHABLE_KEY = 'sb_publishable_sowtXiQPWwwvygDiLFfPbg_UV7OXpS2';
+
+/** Message returned when no credential that can write is available. */
+const NOT_CONFIGURED_MESSAGE = 'administrator session required';
 
 const NOT_CONFIGURED_DETAIL =
-  'Set SUPABASE_SERVICE_ROLE_KEY in the hosting environment (Vercel → Settings → ' +
-  'Environment Variables) to enable feed ingestion. It is never committed to the repo.';
+  'Sign in at /admin and retry: persisting scraped listings runs on the ' +
+  'administrator’s own session (Authorization: Bearer <access token>). ' +
+  'SUPABASE_SERVICE_ROLE_KEY is optional and only needed for server-to-server ' +
+  'or cron calls. Read-only scraping (persist: false) needs no credential.';
+
+function supabaseUrl(): string {
+  return (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
+}
+
+function getPublishableKey(): string {
+  const key =
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    '';
+  const trimmed = key.trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_PUBLISHABLE_KEY;
+}
 
 /**
  * The service-role key, or null when the environment does not define it.
@@ -48,25 +72,78 @@ function getServiceRoleKey(): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function isIngestionConfigured(): boolean {
-  return getServiceRoleKey() !== null;
-}
-
 /**
  * Create a service-role client. Call this INSIDE a request handler, never at
  * module scope, so the key is resolved per invocation.
  *
- * Returns null when the key is absent — callers must then fail closed with a
- * 503 and must not fall back to the publishable key.
+ * Returns null when the key is absent. This is the OPTIONAL path; when it is
+ * absent the caller uses the administrator's session instead, and never falls
+ * back to the publishable key for writes.
  */
 function createServiceClient(): SupabaseClient | null {
   const key = getServiceRoleKey();
   if (!key) return null;
 
-  const url = (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
-
-  return createClient(url, key, {
+  return createClient(supabaseUrl(), key, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+}
+
+/** `Authorization: Bearer <jwt>` → the token, or null. */
+function getBearerToken(req: VercelRequest): string | null {
+  const header = req.headers['authorization'];
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(String(raw).trim());
+  return match ? match[1] : null;
+}
+
+/** Read `sub` out of a JWT payload without verifying it (PostgREST verifies). */
+function jwtSubject(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+    );
+    return typeof payload?.sub === 'string' && payload.sub ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when the token resolves, through PostgREST as that user, to exactly
+ * one user_profiles row with role = 'admin'.
+ */
+async function isAdminSession(token: string): Promise<boolean> {
+  const sub = jwtSubject(token);
+  if (!sub) return false;
+  try {
+    const res = await fetch(
+      `${supabaseUrl()}/rest/v1/user_profiles?select=role&id=eq.${encodeURIComponent(sub)}`,
+      {
+        headers: {
+          apikey: getPublishableKey(),
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    if (!res.ok) return false;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows.length === 1 && rows[0]?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+/** A client that writes as the administrator whose token this is. */
+function createSessionClient(token: string): SupabaseClient {
+  return createClient(supabaseUrl(), getPublishableKey(), {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { headers: { Authorization: `Bearer ${token}` } },
   });
 }
 
@@ -260,8 +337,9 @@ async function discoverUrls(siteUrl: string, sitemapUrl?: string): Promise<strin
 }
 
 // ─── Supabase persist (upsert — update on price/image change) ─────────────
-// Writes go through the server-side service-role client (RLS bypass), never the
-// publishable key: feed_listings is protected and this is a server-only path.
+// Writes run as the signed-in administrator whose bearer token was supplied, so
+// the admin RLS policies on agency_feeds / feed_listings apply. The publishable
+// key alone never writes.
 
 async function resolveAgencyFeedId(
   client: SupabaseClient,
@@ -327,7 +405,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') return res.status(200).end();
     if (req.method !== 'POST') {
       return res.status(405).json({ error: 'POST only' });
@@ -363,15 +441,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       let persisted = 0;
       if (persist) {
-        // Fail closed: no server key means no writes. Read-only scraping below
-        // works without it, so an agency can preview a feed before it is wired.
-        const client = createServiceClient();
-        if (!client) {
-          return res.status(503).json({
-            error: NOT_CONFIGURED_MESSAGE,
-            detail: NOT_CONFIGURED_DETAIL,
-            persisted: 0,
-          });
+        // Fail closed: persisting needs the administrator's session (primary) or
+        // the optional service key. Read-only scraping works without either, so
+        // an agency can preview a feed before it is wired.
+        const bearer = getBearerToken(req);
+        let client: SupabaseClient;
+        if (bearer) {
+          if (!(await isAdminSession(bearer))) {
+            return res.status(403).json({ error: NOT_CONFIGURED_MESSAGE, persisted: 0 });
+          }
+          client = createSessionClient(bearer);
+        } else {
+          const service = createServiceClient();
+          if (!service) {
+            return res.status(401).json({
+              error: NOT_CONFIGURED_MESSAGE,
+              detail: NOT_CONFIGURED_DETAIL,
+              persisted: 0,
+            });
+          }
+          client = service;
         }
         persisted = await persistListings(client, agency, url, london);
       }
