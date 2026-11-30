@@ -36,15 +36,18 @@ class DatabaseWrapper implements Database {
     }
     return mockDb.getCurrentUser();
   }
-  async login(email: string) {
+  async login(email: string, password?: string) {
     // Try Supabase first, fall back to mockDb if it returns null (user not in Supabase Auth)
     if (this.useSupabase) {
       try {
-        const result = await supabaseDb.login(email);
+        const result = await supabaseDb.login(email, password);
         if (result) return result;
       } catch (e) {
         console.warn('Supabase login failed, falling back to mockDb', e);
       }
+      // When a real password was supplied the local demo store must not answer for
+      // Supabase: it matches on email alone and would sign anyone in.
+      if (password) return null;
     }
     return mockDb.login(email);
   }
